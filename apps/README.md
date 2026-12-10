@@ -25,7 +25,7 @@ works unchanged.
 ## Bentra MCP (`apps/bentra-mcp/`)
 
 Minimal single-replica test deployment of the hosted Bentra MCP server
-(`ghcr.io/bentrallc/mcp:edge`, built by the `bentra-mcp` repo) in its own `bentra-mcp`
+(`ghcr.io/bentrallc/mcp:0.7.0`, built by the `bentra-mcp` repo) in its own `bentra-mcp`
 namespace. Plain manifests, no ingress/HPA/PDB. It calls the local Bento on the MacBook at
 `http://100.81.103.1:8000` (Tailscale), so Bento must run with `runserver 0.0.0.0:8000` and
 allow that host. Reach it from the MacBook with `start-port-forwards.sh` in
