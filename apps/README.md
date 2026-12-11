@@ -35,6 +35,14 @@ allow that host. Reach it from the MacBook with `start-port-forwards.sh` in
 (not `rollout restart` — Flux reverts the restart annotation and replaces the pod again). A
 pod replacement kills the port-forward; re-run `start-port-forwards.sh`.
 
+## Terraform state (`apps/tfstate/`)
+
+Namespace `tfstate` holds the Terraform state of `databricks-unity-catalog-terraform`
+(kubernetes backend: one Secret `tfstate-default-<key>` per requested resource, plus a
+Lease per state for locking). Bentra runners authenticate as the `terraform-state`
+ServiceAccount, whose Role covers Secrets and Leases in this namespace only. The
+namespace's quota allows no pods. Token setup: `docs/secrets.md`.
+
 ## Capacitor (Flux UI)
 
 Not deployed in-cluster. Run Capacitor Next locally instead — it uses your kubeconfig and adds
