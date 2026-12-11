@@ -8,4 +8,6 @@ resources:
   - flux-system-limitrange.yaml
   - bento-dev.yaml
   - bentra-mcp.yaml
+  - tfstate.yaml
+  - tfstate-quota.yaml
   - flux-kustomization.yaml

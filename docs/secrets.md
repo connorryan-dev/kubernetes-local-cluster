@@ -108,3 +108,18 @@ kubectl create secret generic bentra-mcp-secrets \
 Same pattern — create it directly in the target namespace with `kubectl create secret`,
 document the exact command in this file or the app's own docs, and never commit the value
 anywhere (plaintext or encrypted).
+
+## Terraform state token (`tfstate` namespace)
+
+`apps/tfstate/` creates the `terraform-state` ServiceAccount (Role: Secrets and Leases in
+`tfstate` only) and a `kubernetes.io/service-account-token` Secret that Kubernetes fills in.
+Nothing secret is in git. Copy the token and CA into Bentra's `tfstate-kind` variable
+collection (used by databricks-unity-catalog-terraform):
+
+```bash
+kubectl -n tfstate get secret terraform-state-token -o jsonpath='{.data.token}' | base64 -d   # KUBE_TOKEN (secret)
+kubectl -n tfstate get secret terraform-state-token -o jsonpath='{.data.ca\.crt}' | base64 -d # KUBE_CLUSTER_CA_CERT_DATA
+```
+
+`KUBE_HOST` is `https://kubernetes.default.svc` from runner pods. To rotate, delete the
+Secret; Flux recreates it and Kubernetes issues a new token.
