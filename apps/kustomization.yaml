@@ -4,3 +4,4 @@ resources:
   - openbao/
   - redis/
   - github-runners/
+  - firefly/

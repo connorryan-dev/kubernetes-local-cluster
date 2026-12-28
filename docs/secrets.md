@@ -82,6 +82,24 @@ kubectl create secret generic redis-secret \
   --from-literal=REDIS_PASSWORD=<new password>
 ```
 
+## Firefly III (`firefly`)
+
+`firefly-secrets` holds `APP_KEY`, `DB_PASSWORD` (Postgres role `firefly` on the NAS) and
+`STATIC_CRON_TOKEN`. `APP_KEY` and `STATIC_CRON_TOKEN` must be exactly 32 characters. The
+values are kept in the MacBook's login Keychain (service `firefly-iii`), so this recreates
+the Secret after a cluster recreate:
+
+```bash
+kc() { security find-generic-password -s firefly-iii -a "$1" -w; }
+kubectl create secret generic firefly-secrets \
+  -n firefly \
+  --from-literal=APP_KEY="$(kc APP_KEY)" \
+  --from-literal=DB_PASSWORD="$(kc DB_PASSWORD)" \
+  --from-literal=STATIC_CRON_TOKEN="$(kc STATIC_CRON_TOKEN)"
+```
+
+Do not regenerate `APP_KEY`: data encrypted with the old one becomes unreadable.
+
 ## Adding a new app-specific Secret
 
 Same pattern — create it directly in the target namespace with `kubectl create secret`,
