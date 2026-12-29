@@ -248,7 +248,7 @@ compares `balance` with Firefly at the end of that date and posts the difference
 "Market value adjustment", with the category "Investment gains" and the ID `sync-<account>-<date>`.
 
 - The account needs an opening balance first. If it really started at 0, add `"from_zero": true` to
-  its first row instead.
+  every row for that account instead.
 - Always import a period before syncing it, and sync dates in order. A transaction imported later
   for an already synced date counts twice until you sync a newer date.
 - There is one adjustment per account and date, and a deleted one is not posted again. To correct a

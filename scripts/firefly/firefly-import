@@ -970,7 +970,7 @@ def sync_balance(context, r, planned):
     synced = last_sync(context.api, r.account, item["id"])
     if not (opening or r.from_zero or synced or r.account in planned):
         raise RowError("set an opening balance first, or the whole balance would count as a gain; "
-                       "use from_zero if the account really started at 0")
+                       "if the account really started at 0, send from_zero on each of its rows")
     if opening and r.date < opening[1]:
         raise RowError("the date is before the opening balance")
     before = Decimal(item["attributes"]["current_balance"]) + planned[r.account]
