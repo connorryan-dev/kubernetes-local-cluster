@@ -6,6 +6,7 @@ on:
       - 'clusters/**'
       - 'infrastructure/**'
       - 'apps/**'
+      - 'scripts/**'
       - '.github/workflows/validate.yml'
 
 jobs:
@@ -30,8 +31,10 @@ jobs:
 
       - name: Set up kubeconform
         run: |
-          curl -s https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz | tar xz
-          sudo mv kubeconform /usr/local/bin
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/kubeconform.tar.gz" \
+            https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz
+          echo "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883  $RUNNER_TEMP/kubeconform.tar.gz" | sha256sum -c
+          sudo tar xzf "$RUNNER_TEMP/kubeconform.tar.gz" -C /usr/local/bin kubeconform
 
       - name: kubeconform validation
         run: |
@@ -46,6 +49,9 @@ jobs:
 
       - name: yamllint validation
         run: |
-          yamllint -c "{extends: default, rules: {line-length: disable, comments: disable}}" \
+          yamllint -d "{extends: default, rules: {line-length: disable, comments: disable}}" \
             clusters/ infrastructure/ apps/ .github/workflows/ || true
           echo "✓ yamllint validation complete (see results above)"
+
+      - name: Firefly script tests
+        run: python3 -m unittest discover -s scripts/firefly/tests

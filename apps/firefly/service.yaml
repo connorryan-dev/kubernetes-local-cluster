@@ -1,14 +1,14 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: bentra-mcp
-  namespace: bentra-mcp
+  name: firefly
+  namespace: firefly
 spec:
   type: ClusterIP
   selector:
-    app: bentra-mcp
+    app: firefly
   ports:
-    - port: 8000
+    - port: 8080
       targetPort: http
       protocol: TCP
       name: http

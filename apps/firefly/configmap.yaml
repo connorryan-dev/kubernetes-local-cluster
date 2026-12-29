@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: firefly-config
+  namespace: firefly
+data:
+  # Must match the port-forward (8085:8080); Firefly builds its links from it.
+  APP_URL: "http://firefly.localhost:8085"
+  TZ: "America/New_York"
+  LOG_CHANNEL: "stdout"
+  # Postgres container on the NAS, reached over the LAN from the Mac mini.
+  DB_CONNECTION: "pgsql"
+  DB_HOST: "192.168.0.183"
+  DB_PORT: "5433"
+  DB_DATABASE: "firefly"
+  DB_USERNAME: "firefly"

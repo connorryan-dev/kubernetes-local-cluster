@@ -22,18 +22,38 @@ works unchanged.
   Deployment/ConfigMap/ServiceAccount/RBAC and the `github-runners` namespace's ResourceQuota.
   The `GITHUB_TOKEN` Secret is manual — see `docs/secrets.md`.
 
-## Bentra MCP (`apps/bentra-mcp/`)
+## Bentra MCP (removed 2026-12-20)
 
-Minimal single-replica test deployment of the hosted Bentra MCP server
-(`ghcr.io/bentrallc/mcp:0.7.0`, built by the `bentra-mcp` repo) in its own `bentra-mcp`
-namespace. Plain manifests, no ingress/HPA/PDB. It calls the local Bento on the MacBook at
-`http://100.81.103.1:8000` (Tailscale), so Bento must run with `runserver 0.0.0.0:8000` and
-allow that host. Reach it from the MacBook with `start-port-forwards.sh` in
-`bento-kubernetes-deployments` (`localhost:8001` → service port 8000; `MCP_RESOURCE_URL` is
-`http://localhost:8001/mcp`). Secrets are manual — see `docs/secrets.md`. The pod pulls
-`edge` on every start: `kubectl -n bentra-mcp delete pod -l app=bentra-mcp` to update
-(not `rollout restart` — Flux reverts the restart annotation and replaces the pod again). A
-pod replacement kills the port-forward; re-run `start-port-forwards.sh`.
+No longer runs in the cluster. For local testing, run it from a `bentra-mcp` checkout with
+`scripts/run-local.sh` (`http://localhost:8001/mcp` against Bento on `localhost:8000`).
+
+## Firefly III (`apps/firefly/`)
+
+Personal finance manager in its own `firefly` namespace. Data lives in the `firefly` database
+(role `firefly`) on the NAS Postgres (`192.168.0.183:5433`), which Bentra dev also uses: skip
+it when cleaning up test databases. Attachments are on the `firefly-upload` PVC, which does
+not survive a cluster recreate. A daily CronJob runs Firefly's recurring tasks.
+
+There is no ingress. Port-forward it and open <http://firefly.localhost:8085>:
+
+```bash
+kubectl --context kind-desktop -n firefly port-forward svc/firefly 8085:8080
+```
+
+To upgrade, bump the image tag in `deployment.yaml`; migrations run on start, so back up the
+database first. The Secret is manual, see `docs/secrets.md`.
+
+The `firefly-backup` CronJob dumps the database every Sunday at 04:00 to the `firefly-backup`
+PVC and keeps the newest 12. The PVC does not survive a cluster recreate, and attachments are
+not included. To take a dump now:
+
+```bash
+kubectl -n firefly create job --from=cronjob/firefly-backup firefly-backup-manual
+```
+
+A launchd job copies the dumps to the MacBook, so one survives losing both the NAS and the mini.
+That copy, restoring a dump and the Finance bot's monthly transaction import are described in
+[docs/firefly-import.md](../docs/firefly-import.md).
 
 ## Terraform state (`apps/tfstate/`)
 

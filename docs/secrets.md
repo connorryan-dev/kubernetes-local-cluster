@@ -82,26 +82,23 @@ kubectl create secret generic redis-secret \
   --from-literal=REDIS_PASSWORD=<new password>
 ```
 
-## Bentra MCP (`bentra-mcp`)
+## Firefly III (`firefly`)
 
-Two Secrets, created after the `bentra-mcp` namespace exists. The image is private on GHCR,
-so it needs a pull secret (PAT with `read:packages`):
-
-```bash
-kubectl create secret docker-registry ghcr-pull \
-  -n bentra-mcp \
-  --docker-server=ghcr.io \
-  --docker-username=<github-user> \
-  --docker-password=<pat-with-read:packages>
-```
-
-And the shared service token whose sha256 is local Bento's `MCP_SERVICE_TOKEN_SHA256`:
+`firefly-secrets` holds `APP_KEY`, `DB_PASSWORD` (Postgres role `firefly` on the NAS) and
+`STATIC_CRON_TOKEN`. `APP_KEY` and `STATIC_CRON_TOKEN` must be exactly 32 characters. The
+values are kept in the MacBook's login Keychain (service `firefly-iii`), so this recreates
+the Secret after a cluster recreate:
 
 ```bash
-kubectl create secret generic bentra-mcp-secrets \
-  -n bentra-mcp \
-  --from-literal=service-token=<service-token>
+kc() { security find-generic-password -s firefly-iii -a "$1" -w; }
+kubectl create secret generic firefly-secrets \
+  -n firefly \
+  --from-literal=APP_KEY="$(kc APP_KEY)" \
+  --from-literal=DB_PASSWORD="$(kc DB_PASSWORD)" \
+  --from-literal=STATIC_CRON_TOKEN="$(kc STATIC_CRON_TOKEN)"
 ```
+
+Do not regenerate `APP_KEY`: data encrypted with the old one becomes unreadable.
 
 ## Adding a new app-specific Secret
 

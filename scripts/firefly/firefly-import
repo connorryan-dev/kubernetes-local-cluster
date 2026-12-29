@@ -1,0 +1,799 @@
+#!/usr/bin/python3 -I
+"""Import normalized bank transactions into Firefly III. See docs/firefly-import.md.
+
+Runs on the Mac mini as the forced command of the Finance bot's SSH key, so everything the
+bot sends is untrusted: arguments come from SSH_ORIGINAL_COMMAND, token and data from stdin.
+"""
+from __future__ import annotations
+
+import contextlib
+import csv
+import fcntl
+import hashlib
+import http.client
+import io
+import json
+import os
+import queue
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import Counter
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+
+BASE_DIR = Path("/Users/connor/firefly-import")
+KUBECTL = "/opt/homebrew/bin/kubectl"
+KUBE_CONTEXT = "kind-desktop"
+SAFE_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
+MAX_BYTES = 5 * 1024 * 1024
+MAX_ROWS = 5000
+HTTP_TIMEOUT = 60
+READY_TIMEOUT = 30
+TRANSFER_DAYS = 5
+MAX_CONNECTION_ERRORS = 3
+USAGE = "usage: [--dry-run] --format json|csv [--month YYYY-MM]  |  [--dry-run] --bootstrap"
+
+
+@dataclass(frozen=True)
+class Account:
+    key: str
+    name: str
+    role: str
+    scope: str
+
+
+ACCOUNTS = {a.key: a for a in (
+    Account("6938", "PNC Spend", "defaultAsset", "personal"),
+    Account("6946", "PNC Reserve", "savingAsset", "personal"),
+    Account("2409", "Discover it", "ccAsset", "personal"),
+    Account("6673", "Venture", "ccAsset", "personal"),
+    Account("apple_card", "Apple Card", "ccAsset", "personal"),
+    Account("1804", "Mercury Credit", "ccAsset", "business"),
+    Account("5748", "Mercury Checking", "defaultAsset", "business"),
+    Account("9441", "Mercury Savings", "savingAsset", "business"),
+    Account("7825", "Individual Cash Account", "defaultAsset", "personal"),
+)}
+APPLE = "apple_card"
+SCOPE_NOTES = {"personal": "Personal.", "business": "Business (Bentra Labs)."}
+CATEGORIES = ("Groceries", "Dining", "Transport", "Subscriptions", "Utilities", "Software/SaaS",
+              "Cloud", "Shopping", "Travel", "Health", "Income", "Transfers")
+BUDGETS = ("Groceries", "Dining", "Shopping", "Software/SaaS")
+FIELDS = ("source_account", "external_id", "date", "amount", "direction", "description", "merchant",
+          "category", "kind", "transfer_account", "pending", "currency")
+# Kept in internal_reference while only one side of a transfer has been seen.
+MISSING = {"in": "missing:in", "out": "missing:out"}
+
+
+class InputError(Exception):
+    """The request is wrong; nothing was posted."""
+
+
+class RunError(Exception):
+    """Firefly or kubectl can't be used."""
+
+
+class ApiError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status  # 0 means no usable reply
+
+
+@dataclass(frozen=True)
+class Options:
+    dry_run: bool = False
+    bootstrap: bool = False
+    fmt: str | None = None
+    month: str | None = None
+
+
+@dataclass(frozen=True)
+class Row:
+    number: int
+    source_account: str
+    external_id: str
+    date: str
+    amount: str
+    direction: str
+    description: str
+    merchant: str
+    category: str
+    kind: str
+    transfer_account: str
+    pending: bool
+
+
+@dataclass(frozen=True)
+class Half:
+    """A transfer already in Firefly of which only one side has been seen."""
+    from_key: str
+    to_key: str
+    amount: str
+    direction: str  # the side Firefly already has
+    date: str
+    journal: str
+    group: str
+
+
+@dataclass(frozen=True)
+class Transfer:
+    out_leg: Row | Half | None
+    in_leg: Row | Half | None
+
+    @property
+    def leg(self):
+        return self.out_leg or self.in_leg
+
+    @property
+    def from_key(self):
+        return self.out_leg.source_account if self.out_leg else self.in_leg.transfer_account
+
+    @property
+    def to_key(self):
+        return self.out_leg.transfer_account if self.out_leg else self.in_leg.source_account
+
+
+# --- Arguments and stdin ---------------------------------------------------------------------
+
+def requested_args(argv, environ):
+    """Return (arguments, forced). An SSH command always wins over argv."""
+    command = environ.get("SSH_ORIGINAL_COMMAND")
+    if command is None:
+        return list(argv), False
+    if len(command) > 100 or not re.fullmatch(r"[A-Za-z0-9 -]*", command):
+        raise InputError("command not allowed. " + USAGE)
+    return command.split(" ") if command else [], True
+
+
+def parse_options(args):
+    found = {}
+    rest = [a for a in args if a != ""]
+    while rest:
+        name, rest = rest[0], rest[1:]
+        if name in found:
+            raise InputError("argument given twice. " + USAGE)
+        if name in ("--dry-run", "--bootstrap"):
+            found = {**found, name: True}
+        elif name == "--format" and rest and rest[0] in ("json", "csv"):
+            found, rest = {**found, name: rest[0]}, rest[1:]
+        elif name == "--month" and rest and re.fullmatch(r"20[0-9]{2}-(0[1-9]|1[0-2])", rest[0]):
+            found, rest = {**found, name: rest[0]}, rest[1:]
+        else:
+            raise InputError("argument not allowed. " + USAGE)
+    options = Options("--dry-run" in found, "--bootstrap" in found, found.get("--format"), found.get("--month"))
+    if options.bootstrap == bool(options.fmt) or (options.bootstrap and options.month):
+        raise InputError("use either --format or --bootstrap. " + USAGE)
+    return options
+
+
+def read_limited(stream):
+    data = stream.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise InputError("input is larger than %d bytes" % MAX_BYTES)
+    return data
+
+
+def split_input(data, env_token):
+    """Return (token, transactions text)."""
+    first, rest = (env_token.encode(), data) if env_token else data.partition(b"\n")[::2]
+    token = first.strip()
+    if not re.fullmatch(rb"[A-Za-z0-9._~+/=-]{20,4096}", token):
+        raise InputError("the first line of stdin must be the Firefly token")
+    try:
+        return token.decode("ascii"), rest.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise InputError("the transactions are not valid UTF-8") from None
+
+
+# --- Rows ------------------------------------------------------------------------------------
+
+def load_json(text):
+    try:
+        rows = json.loads(text, parse_float=str, parse_int=str, parse_constant=str)
+    except (ValueError, RecursionError):
+        raise InputError("the input is not valid JSON") from None
+    if not isinstance(rows, list):
+        raise InputError("the JSON input must be an array")
+    if not all(isinstance(r, dict) for r in rows):
+        raise InputError("every item in the JSON array must be an object")
+    return rows
+
+
+def load_csv(text):
+    try:
+        reader = csv.DictReader(io.StringIO(text, newline=""), strict=True)
+        header = reader.fieldnames or []
+        if not header or len(set(header)) != len(header) or not set(header) <= set(FIELDS):
+            raise InputError("the first CSV line must be a header with known field names")
+        rows = list(reader)
+    except csv.Error:
+        raise InputError("the input is not valid CSV") from None
+    if any(None in r or None in r.values() for r in rows):
+        raise InputError("a CSV line has a different number of columns than the header")
+    return rows
+
+
+def clean(value):
+    """Text with whitespace collapsed; None for a value that isn't text."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return " ".join(value.split()) if isinstance(value, str) else None
+
+
+def is_date(text):
+    if not re.fullmatch(r"20[0-9]{2}-[0-9]{2}-[0-9]{2}", text):
+        return False
+    try:
+        date.fromisoformat(text)
+    except ValueError:
+        return False
+    return True
+
+
+def transfer_problem(v):
+    if v["kind"] != "transfer":
+        return "only allowed when kind is transfer" if v["transfer_account"] else None
+    if v["transfer_account"] not in ACCOUNTS or v["transfer_account"] == v["source_account"]:
+        return "must be another known account"
+    return None
+
+
+def row_problems(raw, v):
+    """Yield 'field: reason' without repeating anything from the input, which may be private."""
+    if not set(raw) <= set(FIELDS):
+        yield "unknown field"
+    for name in FIELDS:
+        if v[name] is None or not v[name].isprintable():
+            yield name + ": must be plain text"
+            return
+    apple = v["source_account"] == APPLE
+    amount_ok = re.fullmatch(r"[0-9]{1,9}(\.[0-9]{1,2})?", v["amount"]) and Decimal(v["amount"]) > 0
+    id_ok = not v["external_id"] if apple else re.fullmatch(r"[A-Za-z0-9_-]{1,200}", v["external_id"])
+    checks = (
+        ("source_account", v["source_account"] in ACCOUNTS, "unknown account"),
+        ("external_id", id_ok, "must be empty for apple_card, otherwise letters, digits, - and _"),
+        ("date", is_date(v["date"]), "must be YYYY-MM-DD"),
+        ("amount", amount_ok, "must be a positive number with at most 2 decimals"),
+        ("direction", v["direction"] in ("in", "out"), "must be in or out"),
+        ("direction", v["kind"] != "refund" or v["direction"] == "in", "must be in for a refund"),
+        ("description", 0 < len(v["description"]) <= 1000, "must have 1 to 1000 characters"),
+        ("merchant", len(v["merchant"]) <= 255, "must have at most 255 characters"),
+        ("merchant", v["merchant"] or not apple, "required for apple_card"),
+        ("category", len(v["category"]) <= 100, "must have at most 100 characters"),
+        ("kind", v["kind"] in ("normal", "refund", "transfer"), "must be normal, refund or transfer"),
+        ("pending", v["pending"] in ("true", "false"), "must be true or false"),
+        ("currency", v["currency"] == "USD", "only USD is supported"),
+    )
+    for name, passed, reason in checks:
+        if not passed:
+            yield "%s: %s" % (name, reason)
+    problem = transfer_problem(v)
+    if problem:
+        yield "transfer_account: " + problem
+
+
+def read_values(raw):
+    values = {name: clean(raw.get(name)) for name in FIELDS}
+    return {**values, "kind": values["kind"] if values["kind"] != "" else "normal",
+            "currency": values["currency"] if values["currency"] != "" else "USD"}
+
+
+def to_row(number, v):
+    kept = {k: v[k] for k in FIELDS if k not in ("currency", "pending", "amount")}
+    return Row(number=number, amount="%.2f" % Decimal(v["amount"]), pending=v["pending"] == "true", **kept)
+
+
+def with_apple_ids(rows):
+    """Wallet exports have no ID: hash the row plus its position among identical rows."""
+    seen, result = Counter(), []
+    for r in rows:
+        if r.source_account == APPLE and not r.pending:
+            key = (r.date, r.amount, r.direction, r.merchant)
+            seen[key] += 1
+            digest = hashlib.sha256(json.dumps([*key, seen[key]]).encode()).hexdigest()
+            result.append(replace(r, external_id="apple-" + digest))
+        else:
+            result.append(r)
+    return result
+
+
+def parse_rows(text, fmt):
+    raw_rows = load_json(text) if fmt == "json" else load_csv(text)
+    if len(raw_rows) > MAX_ROWS:
+        raise InputError("more than %d rows" % MAX_ROWS)
+    parsed = [(n, raw, read_values(raw)) for n, raw in enumerate(raw_rows, 1)]
+    errors = ["row %d: %s" % (n, p) for n, raw, v in parsed for p in row_problems(raw, v)]
+    ids = Counter(v["external_id"] for _, _, v in parsed if v["external_id"])
+    errors += ["row %d: duplicate external_id in this file" % n for n, _, v in parsed if ids[v["external_id"]] > 1]
+    if errors:
+        more = ["... and %d more" % (len(errors) - 50)] if len(errors) > 50 else []
+        raise InputError("\n".join(["invalid input, nothing was posted:"] + errors[:50] + more))
+    return with_apple_ids([to_row(n, v) for n, _, v in parsed])
+
+
+# --- Transfers -------------------------------------------------------------------------------
+
+def days_apart(a, b):
+    return abs((date.fromisoformat(a) - date.fromisoformat(b)).days)
+
+
+def match_sides(outs, ins):
+    """Pair two date-ordered lists: most pairs first, then smallest date gaps, then stored halves.
+
+    Choosing pairs one at a time can leave a side alone, which would post its transfer twice.
+    """
+    best = [[(0, 0, 0)] * (len(ins) + 1) for _ in range(len(outs) + 1)]
+
+    def paired(i, j):
+        out, back = outs[i], ins[j]
+        gap, stored = days_apart(out.date, back.date), isinstance(out, Half) + isinstance(back, Half)
+        if gap > TRANSFER_DAYS or stored == 2:
+            return None
+        count, gaps, halves = best[i + 1][j + 1]
+        return count + 1, gaps - gap, halves + stored
+
+    for i in reversed(range(len(outs))):
+        for j in reversed(range(len(ins))):
+            best[i][j] = max(best[i + 1][j], best[i][j + 1], paired(i, j) or (0, 0, 0))
+    i, j, pairs = 0, 0, []
+    while i < len(outs) and j < len(ins):
+        if best[i][j] == paired(i, j):
+            pairs.append((outs[i], ins[j]))
+            i, j = i + 1, j + 1
+        elif best[i][j] == best[i + 1][j]:
+            i += 1
+        else:
+            j += 1
+    return pairs
+
+
+def pair_transfers(rows, halves=()):
+    """Join the two sides of each transfer; a row without a partner stays alone."""
+    def route(side):
+        if isinstance(side, Half):
+            return side.from_key, side.to_key, side.amount
+        ends = (side.source_account, side.transfer_account)
+        return (*(ends if side.direction == "out" else ends[::-1]), side.amount)
+
+    def order(side):
+        return side.date, side.journal if isinstance(side, Half) else side.external_id
+
+    sides, result = sorted([*rows, *halves], key=order), []
+    for key in sorted({route(s) for s in sides}):
+        here = [s for s in sides if route(s) == key]
+        outs, ins = ([s for s in here if s.direction == d] for d in ("out", "in"))
+        pairs = match_sides(outs, ins)
+        done = {id(s) for pair in pairs for s in pair}
+        result += [Transfer(*pair) for pair in pairs]
+        result += [Transfer(s, None) if s.direction == "out" else Transfer(None, s)
+                   for s in here if id(s) not in done and not isinstance(s, Half)]
+    return result
+
+
+# --- Firefly API -----------------------------------------------------------------------------
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
+class Firefly:
+    def __init__(self, url, token):
+        self._url = url
+        self._token = token
+        # No proxies and no redirects: the token must only ever go to the port-forward.
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+
+    def call(self, method, path, query=None, body=None):
+        url = self._url + path + ("?" + urllib.parse.urlencode(query) if query else "")
+        request = urllib.request.Request(url, method=method, data=None if body is None else json.dumps(body).encode())
+        request.add_header("Accept", "application/json")
+        request.add_header("Content-Type", "application/json")
+        request.add_header("Authorization", "Bearer " + self._token)
+        try:
+            with self._opener.open(request, timeout=HTTP_TIMEOUT) as reply:
+                return json.loads(reply.read())
+        except urllib.error.HTTPError as error:
+            with error:
+                raise ApiError(error.code, error_text(error)) from None
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            raise ApiError(0, "no usable reply (%s)" % type(error).__name__) from None
+
+    def list(self, path, **query):
+        page, pages, items = 1, 1, []
+        while page <= pages:
+            reply = self.call("GET", path, {**query, "limit": 100, "page": page})
+            items = items + reply["data"]
+            pages = int(reply.get("meta", {}).get("pagination", {}).get("total_pages", 1))
+            page += 1
+        return items
+
+    def knows(self, external_id):
+        """True if the ID is on any transaction, including deleted ones."""
+        query = {"external_identifier": external_id, "internal_reference": external_id, "include_deleted": "true"}
+        return self.call("GET", "/api/v1/search/transactions/count", query)["count"] > 0
+
+
+def error_text(error):
+    try:
+        body = json.loads(error.read())
+        details = [m for group in (body.get("errors") or {}).values() for m in group]
+        return " ".join(str(m) for m in details or [body.get("message", "")])[:300]
+    except (OSError, ValueError, AttributeError, TypeError, http.client.HTTPException):
+        return "unreadable error"
+
+
+@contextlib.contextmanager
+def port_forward():
+    """Forward a free 127.0.0.1 port, chosen by kubectl, to the Firefly service."""
+    command = [KUBECTL, "--context", KUBE_CONTEXT, "-n", "firefly", "port-forward",
+               "--address", "127.0.0.1", "svc/firefly", ":8080"]
+    env = {"PATH": SAFE_PATH, "HOME": str(Path.home())}
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True, env=env)
+    lines = queue.Queue()
+
+    def drain():  # keep reading, or kubectl blocks once the pipe is full
+        for line in process.stdout:
+            lines.put(line)
+        lines.put(None)
+
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
+    try:
+        url = forwarded_url(lines)
+        wait_until_healthy(url)
+        yield url
+    finally:
+        process.terminate()
+        try:
+            process.wait(5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        reader.join(5)
+        process.stdout.close()
+
+
+def forwarded_url(lines):
+    deadline, seen = time.monotonic() + READY_TIMEOUT, ""
+    while True:
+        try:
+            line = lines.get(timeout=max(0.01, deadline - time.monotonic()))
+        except queue.Empty:
+            raise RunError("the port-forward did not start in time") from None
+        if line is None:
+            raise RunError("the port-forward failed: " + (seen.strip()[-300:] or "no output"))
+        match = re.match(r"Forwarding from 127\.0\.0\.1:([0-9]+) ", line)
+        if match:
+            return "http://127.0.0.1:" + match.group(1)
+        seen += line
+
+
+def wait_until_healthy(url):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    deadline = time.monotonic() + READY_TIMEOUT
+    while time.monotonic() < deadline:
+        try:
+            with opener.open(url + "/health", timeout=5):
+                return
+        except OSError:
+            time.sleep(0.5)
+    raise RunError("Firefly is not answering through the port-forward")
+
+
+# --- Reporting -------------------------------------------------------------------------------
+
+def say(text):
+    """Print, but let the run finish if the SSH client has gone away."""
+    with contextlib.suppress(BrokenPipeError):
+        print(text, flush=True)
+
+
+class Log:
+    """One private file per run: row numbers, IDs and results, never descriptions or the token."""
+
+    def __init__(self):
+        folder = BASE_DIR / "logs"
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = folder / ("%s-%d.log" % (datetime.now().strftime("%Y%m%d-%H%M%S-%f"), os.getpid()))
+        self._file = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w")
+
+    def write(self, text):
+        self._file.write("%s %s\n" % (datetime.now().isoformat(timespec="seconds"), text))
+        self._file.flush()
+
+    def close(self):
+        self._file.close()
+
+
+class Report:
+    KINDS = ("created", "duplicate", "pending", "out-of-month", "flagged", "failed")
+
+    def __init__(self, log, dry_run):
+        self._log, self._dry_run, self._counts = log, dry_run, Counter()
+
+    def add(self, kind, rows, note="", private=""):
+        self._counts[kind] += 1
+        numbers = "+".join(str(r.number) for r in rows)
+        ids = " ".join(r.external_id or "-" for r in rows)
+        self._log.write("%s row=%s id=%s %s" % (kind, numbers, ids, note))
+        if kind in ("flagged", "failed") or self._dry_run:
+            label = "would create" if kind == "created" and self._dry_run else kind
+            r = rows[0]
+            say(" ".join(x for x in ("row %s: %s" % (numbers, label), r.date, r.source_account, r.direction, r.amount,
+                                     r.merchant or r.description, note, private) if x))
+
+    def finish(self):
+        line = " ".join("%s=%d" % (k, self._counts[k]) for k in self.KINDS)
+        self._log.write(line)
+        say(("dry-run: " if self._dry_run else "summary: ") + line)
+        return 1 if self._counts["failed"] else 0
+
+
+@contextlib.contextmanager
+def run_lock():
+    BASE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open(BASE_DIR / "lock", "w") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise InputError("another run is in progress") from None
+        yield
+
+
+# --- Bootstrap -------------------------------------------------------------------------------
+
+def find_account(existing, account):
+    """Match by number (a full number ending in the key counts), then by exact name."""
+    def number(item):
+        return str(item["attributes"].get("account_number") or "")
+    by_number = [i for i in existing if number(i) == account.key
+                 or (account.key.isdigit() and number(i).endswith(account.key))]
+    found = by_number or [i for i in existing if i["attributes"]["name"].lower() == account.name.lower()]
+    if len(found) > 1:
+        raise RunError("more than one Firefly account matches %s" % account.key)
+    return found[0] if found else None
+
+
+def account_body(account):
+    card = {"credit_card_type": "monthlyFull", "monthly_payment_date": "%d-01-01" % date.today().year}
+    return {"name": account.name, "type": "asset", "account_role": account.role, "account_number": account.key,
+            "currency_code": "USD", "notes": SCOPE_NOTES[account.scope] + " Filled by the Finance bot.",
+            **(card if account.role == "ccAsset" else {})}
+
+
+def bootstrap(api, options, log):
+    assets = api.list("/api/v1/accounts", type="asset")
+    liabilities = api.list("/api/v1/accounts", type="liabilities")
+    for account in ACCOUNTS.values():
+        if find_account(liabilities, account):
+            raise RunError("account %s exists as a liability; it must be an asset account" % account.key)
+    todo = [("/api/v1/accounts", account_body(a)) for a in ACCOUNTS.values() if not find_account(assets, a)]
+    for path, names in (("/api/v1/categories", CATEGORIES), ("/api/v1/budgets", BUDGETS)):
+        have = {i["attributes"]["name"].lower() for i in api.list(path)}
+        todo += [(path, {"name": n}) for n in names if n.lower() not in have]
+    for path, body in todo:
+        if not options.dry_run:
+            api.call("POST", path, body=body)
+        text = "%s %s: %s" % ("would create" if options.dry_run else "created", path.rsplit("/", 1)[1], body["name"])
+        log.write(text)
+        say(text)
+    total = len(ACCOUNTS) + len(CATEGORIES) + len(BUDGETS)
+    say("summary: %s=%d existing=%d" % ("would-create" if options.dry_run else "created", len(todo), total - len(todo)))
+    return 0
+
+
+# --- Import ----------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Context:
+    api: Firefly
+    account_ids: dict
+    budget_ids: dict
+    dry_run: bool
+
+
+def make_context(api, rows, dry_run):
+    assets = api.list("/api/v1/accounts", type="asset")
+    keys = sorted({k for r in rows for k in (r.source_account, r.transfer_account) if k})
+    found = {k: find_account(assets, ACCOUNTS[k]) for k in keys}
+    missing = [k for k in keys if not found[k]]
+    if missing:
+        raise RunError("no Firefly asset account for %s; run --bootstrap first" % ", ".join(missing))
+    budgets = {i["attributes"]["name"]: i["id"] for i in api.list("/api/v1/budgets")}
+    return Context(api, {k: i["id"] for k, i in found.items()}, budgets, dry_run)
+
+
+def simple_body(context, r):
+    account_id, party = context.account_ids[r.source_account], (r.merchant or r.description)[:255]
+    sides = ({"type": "withdrawal", "source_id": account_id, "destination_name": party} if r.direction == "out"
+             else {"type": "deposit", "source_name": party, "destination_id": account_id})
+    budget = context.budget_ids.get(r.category) if r.direction == "out" and r.category in BUDGETS else None
+    tags = ["finance-bot", ACCOUNTS[r.source_account].scope] + (["refund"] if r.kind == "refund" else [])
+    return {**sides, "date": r.date, "amount": r.amount, "currency_code": "USD", "description": r.description,
+            "external_id": r.external_id, "tags": tags,
+            **({"category_name": r.category} if r.category else {}), **({"budget_id": budget} if budget else {})}
+
+
+def transfer_body(context, t):
+    scopes = sorted({ACCOUNTS[t.from_key].scope, ACCOUNTS[t.to_key].scope})
+    reference = t.in_leg.external_id if t.out_leg and t.in_leg else MISSING["in" if t.out_leg else "out"]
+    return {"type": "transfer", "source_id": context.account_ids[t.from_key],
+            "destination_id": context.account_ids[t.to_key], "date": t.leg.date, "amount": t.leg.amount,
+            "currency_code": "USD", "description": t.leg.description, "external_id": t.leg.external_id,
+            "internal_reference": reference, "category_name": t.leg.category or "Transfers",
+            "tags": ["finance-bot", *scopes]}
+
+
+def post(context, body):
+    """Store one transaction. Returns (result, public note, private note)."""
+    if context.dry_run:
+        return "created", "", ""
+    try:
+        context.api.call("POST", "/api/v1/transactions", body={"error_if_duplicate_hash": True, "apply_rules": True,
+                                                               "transactions": [body]})
+    except ApiError as error:
+        # Firefly reports every storage error as a 422, so only this exact text is a duplicate.
+        if error.status == 422 and "Duplicate of transaction #" in str(error):
+            return "duplicate", "same content", ""
+        if error.status == 0 or error.status >= 500:
+            if context.api.knows(body["external_id"]):
+                return "created", "confirmed after a lost reply", ""
+            if error.status == 0:
+                raise
+        return "failed", "status=%d" % error.status, str(error)
+    return "created", "", ""
+
+
+def waiting_halves(context, leg):
+    """Transfers in Firefly that this row could complete."""
+    t = Transfer(leg, None) if leg.direction == "out" else Transfer(None, leg)
+    day, span = date.fromisoformat(leg.date), timedelta(days=TRANSFER_DAYS)
+    ends = (str(context.account_ids[t.from_key]), str(context.account_ids[t.to_key]))
+    groups = context.api.list("/api/v1/accounts/%s/transactions" % ends[0], type="transfer",
+                              start=(day - span).isoformat(), end=(day + span).isoformat())
+    return {Half(t.from_key, t.to_key, leg.amount, "in" if leg.direction == "out" else "out", s["date"][:10],
+                 str(s["transaction_journal_id"]), str(g["id"]))
+            for g in groups for s in g["attributes"]["transactions"]
+            if (str(s["source_id"]), str(s["destination_id"])) == ends
+            and Decimal(s["amount"]) == Decimal(leg.amount) and s["internal_reference"] == MISSING[leg.direction]}
+
+
+def join_transfer(context, leg, half):
+    if not context.dry_run:
+        context.api.call("PUT", "/api/v1/transactions/" + half.group, body={
+            "apply_rules": False, "fire_webhooks": False,
+            "transactions": [{"transaction_journal_id": half.journal, "internal_reference": leg.external_id}]})
+    return "duplicate", "second side of an existing transfer", ""
+
+
+def post_transfer(context, t):
+    result, note, private = post(context, transfer_body(context, t))
+    one_sided = "" if t.out_leg and t.in_leg else "only one side seen"
+    return result, " ".join(x for x in (note, one_sided) if x), private
+
+
+def transfer_job(context, t):
+    sides = [x for x in (t.out_leg, t.in_leg) if x]
+    legs = [x for x in sides if isinstance(x, Row)]
+    half = next((x for x in sides if isinstance(x, Half)), None)
+    return legs, (lambda: join_transfer(context, legs[0], half)) if half else (lambda: post_transfer(context, t))
+
+
+def plan_jobs(context, rows):
+    """Return [(rows used, function that posts them)]."""
+    legs = [r for r in rows if r.kind == "transfer"]
+    halves = {h for leg in legs for h in waiting_halves(context, leg)}
+    return ([([r], lambda r=r: post(context, simple_body(context, r))) for r in rows if r.kind != "transfer"]
+            + [transfer_job(context, t) for t in pair_transfers(legs, halves)])
+
+
+def select_rows(rows, options, report):
+    """Set aside rows that should not be posted."""
+    keep = []
+    for r in rows:
+        if options.month and not r.date.startswith(options.month + "-"):
+            report.add("out-of-month", [r])
+        elif r.pending:
+            report.add("pending", [r])
+        elif r.category and r.category not in CATEGORIES:
+            report.add("flagged", [r], "unknown category")
+        else:
+            keep.append(r)
+    return keep
+
+
+def drop_known(api, rows, report):
+    keep = []
+    for r in rows:
+        if api.knows(r.external_id):
+            report.add("duplicate", [r])
+        else:
+            keep.append(r)
+    return keep
+
+
+def import_rows(api, rows, options, log):
+    report = Report(log, options.dry_run)
+    wanted = select_rows(rows, options, report)
+    context = make_context(api, wanted, options.dry_run)
+    fresh = drop_known(api, wanted, report)
+    broken = 0
+    for used, job in plan_jobs(context, fresh):
+        if broken >= MAX_CONNECTION_ERRORS:
+            report.add("failed", used, "not attempted, connection lost")
+            continue
+        try:
+            result, note, private = job()
+            broken = 0
+        except ApiError as error:
+            result, note, private = "failed", "status=%d" % error.status, str(error)
+            broken = broken + 1 if error.status == 0 else 0
+        report.add(result, used, note, private)
+    return report.finish()
+
+
+# --- Entry point -----------------------------------------------------------------------------
+
+def run(argv, environ, log):
+    args, forced = requested_args(argv, environ)
+    options = parse_options(args)
+    log.write("start forced=%s %s script=%s" % (forced, options, hashlib.sha256(
+        Path(__file__).read_bytes()).hexdigest()[:16]))
+    env_token = None if forced else environ.get("FIREFLY_TOKEN")
+    needs_stdin = not (env_token and options.bootstrap)
+    token, text = split_input(read_limited(sys.stdin.buffer) if needs_stdin else b"", env_token)
+    rows = [] if options.bootstrap else parse_rows(text, options.fmt)
+    with run_lock(), port_forward() as url:
+        api = Firefly(url, token)
+        try:
+            api.call("GET", "/api/v1/about/user")
+            return bootstrap(api, options, log) if options.bootstrap else import_rows(api, rows, options, log)
+        except ApiError as error:
+            if error.status == 401:
+                raise InputError("Firefly rejected the token") from None
+            log.write("api error status=%d" % error.status)
+            say("error: Firefly answered %d: %s" % (error.status, error))
+            return 1
+
+
+def main(argv, environ):
+    os.umask(0o077)
+    log = Log()
+    try:
+        return run(argv, environ, log)
+    except (InputError, RunError) as error:
+        log.write("rejected: %s" % str(error).replace("\n", " | "))
+        say("error: %s" % error)
+        return 2
+    except Exception as error:  # last resort: no exception text, it could contain input
+        log.write("internal error %s\n%s" % (type(error).__name__, "".join(traceback.format_tb(error.__traceback__))))
+        say("error: internal error (%s), see the log on the mini" % type(error).__name__)
+        return 1
+    finally:
+        log.close()
+
+
+def stop(number, _frame):
+    raise SystemExit(128 + number)
+
+
+if __name__ == "__main__":
+    for name in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(name, stop)
+    code = main(sys.argv[1:], os.environ)
+    with contextlib.suppress(OSError):
+        sys.stdout.flush()
+    os._exit(code)  # skip the interpreter's own flush, which fails if the client is gone

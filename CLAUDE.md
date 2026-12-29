@@ -18,7 +18,7 @@ kubectl kustomize infrastructure > /dev/null   # kustomize build for a given tre
 kubectl kustomize apps > /dev/null
 kubectl kustomize clusters/desktop > /dev/null
 kubectl kustomize <dir> | kubeconform -summary -ignore-missing-schemas
-yamllint -c "{extends: default, rules: {line-length: disable, comments: disable}}" clusters/ infrastructure/ apps/ .github/workflows/
+yamllint -d "{extends: default, rules: {line-length: disable, comments: disable}}" clusters/ infrastructure/ apps/ .github/workflows/
 ```
 
 Trigger reconciliation manually instead of waiting for the sync interval:
@@ -44,7 +44,13 @@ flux bootstrap github --owner=connorryan-dev --repository=kubernetes-local-clust
 # then manually re-create Secrets (docs/secrets.md) — nothing in git restores them
 ```
 
-There is no test suite, package manager, or build step in this repo — "correctness" means a
+The one exception to "manifests and docs only" is `scripts/firefly/` (transaction import and backup
+copy, see `docs/firefly-import.md`). Test it with the macOS system Python it runs on:
+```bash
+/usr/bin/python3 -m unittest discover -s scripts/firefly/tests
+```
+
+Otherwise there is no test suite, package manager, or build step in this repo — "correctness" means a
 manifest that builds cleanly with `kustomize`, passes `kubeconform`, and reconciles `Ready=True`
 in Flux.
 

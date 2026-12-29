@@ -10,4 +10,5 @@ resources:
   - bentra-mcp.yaml
   - tfstate.yaml
   - tfstate-quota.yaml
+  - firefly.yaml
   - flux-kustomization.yaml
