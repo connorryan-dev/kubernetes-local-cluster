@@ -43,6 +43,17 @@ kubectl --context kind-desktop -n firefly port-forward svc/firefly 8085:8080
 To upgrade, bump the image tag in `deployment.yaml`; migrations run on start, so back up the
 database first. The Secret is manual, see `docs/secrets.md`.
 
+The `firefly-backup` CronJob dumps the database every Sunday at 04:00 to the `firefly-backup`
+PVC and keeps the newest 12. The PVC does not survive a cluster recreate, and attachments are
+not included. To take a dump now:
+
+```bash
+kubectl -n firefly create job --from=cronjob/firefly-backup firefly-backup-manual
+```
+
+Restore a dump with `pg_restore --clean --if-exists --no-owner` as the `firefly` role, with the
+`firefly` Deployment stopped.
+
 ## Capacitor (Flux UI)
 
 Not deployed in-cluster. Run Capacitor Next locally instead — it uses your kubeconfig and adds
