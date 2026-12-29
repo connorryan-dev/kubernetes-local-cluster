@@ -14,8 +14,8 @@ def parse(rows, fmt="json"):
 class Arguments(unittest.TestCase):
     def test_accepts_the_allowlist(self):
         o = fi.parse_options("--dry-run --format json --month 2026-12".split())
-        self.assertEqual((o.dry_run, o.bootstrap, o.fmt, o.month), (True, False, "json", "2026-12"))
-        self.assertTrue(fi.parse_options(["--bootstrap"]).bootstrap)
+        self.assertEqual((o.dry_run, o.mode, o.fmt, o.month), (True, "--format", "json", "2026-12"))
+        self.assertEqual(fi.parse_options(["--bootstrap"]).mode, "--bootstrap")
 
     def test_rejects_everything_else(self):
         for bad in ["", "ls", "--format", "--format xml", "--format=json", "--month 2026-13 --format json",

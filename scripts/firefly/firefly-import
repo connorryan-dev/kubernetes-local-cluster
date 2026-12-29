@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Import normalized bank transactions into Firefly III. See docs/firefly-import.md.
+"""Import bank transactions into Firefly III and correct its balances. See docs/firefly-import.md.
 
 Runs on the Mac mini as the forced command of the Finance bot's SSH key, so everything the
 bot sends is untrusted: arguments come from SSH_ORIGINAL_COMMAND, token and data from stdin.
@@ -41,7 +41,8 @@ HTTP_TIMEOUT = 60
 READY_TIMEOUT = 30
 TRANSFER_DAYS = 5
 MAX_CONNECTION_ERRORS = 3
-USAGE = "usage: [--dry-run] --format json|csv [--month YYYY-MM]  |  [--dry-run] --bootstrap"
+MODES = ("--bootstrap", "--list-accounts", "--set-opening-balances", "--sync-balances", "--convert-transfers")
+USAGE = "usage: [--dry-run] --format json|csv [--month YYYY-MM]  |  [--dry-run] " + "|".join(MODES)
 
 
 @dataclass(frozen=True)
@@ -62,7 +63,15 @@ ACCOUNTS = {a.key: a for a in (
     Account("5748", "Mercury Checking", "defaultAsset", "business"),
     Account("9441", "Mercury Savings", "savingAsset", "business"),
     Account("7825", "Individual Cash Account", "defaultAsset", "personal"),
+    Account("0027", "Fidelity Brokerage", "savingAsset", "personal"),
+    Account("6770", "Fidelity Roth IRA", "savingAsset", "personal"),
+    Account("9253", "Kroger 401(k)", "savingAsset", "personal"),
+    Account("3948", "YipIt 401(k)", "savingAsset", "personal"),
 )}
+INVESTMENTS = ("0027", "6770", "9253", "3948")  # the only accounts --sync-balances may adjust
+ADJUSTMENT = "Market value adjustment"
+ADJUSTMENT_CATEGORY = "Investment gains"
+SYNC_PREFIX = "sync-"
 APPLE = "apple_card"
 SCOPE_NOTES = {"personal": "Personal.", "business": "Business (Bentra Labs)."}
 CATEGORIES = ("Groceries", "Dining", "Transport", "Subscriptions", "Utilities", "Software/SaaS",
@@ -82,6 +91,10 @@ class RunError(Exception):
     """Firefly or kubectl can't be used."""
 
 
+class RowError(Exception):
+    """This row can't be done. The text is logged, so it must not contain amounts."""
+
+
 class ApiError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
@@ -91,7 +104,7 @@ class ApiError(Exception):
 @dataclass(frozen=True)
 class Options:
     dry_run: bool = False
-    bootstrap: bool = False
+    mode: str = "--format"
     fmt: str | None = None
     month: str | None = None
 
@@ -110,6 +123,48 @@ class Row:
     kind: str
     transfer_account: str
     pending: bool
+
+    @property
+    def log_id(self):
+        return self.external_id or "-"
+
+    @property
+    def label(self):
+        return " ".join((self.date, self.source_account, self.direction, self.amount,
+                         self.merchant or self.description))
+
+
+@dataclass(frozen=True)
+class BalanceRow:
+    """A line of --set-opening-balances or --sync-balances."""
+    number: int
+    account: str
+    date: str
+    amount: Decimal
+    from_zero: bool = False
+
+    @property
+    def log_id(self):
+        return self.account
+
+    @property
+    def label(self):
+        return self.account + " " + self.date
+
+
+@dataclass(frozen=True)
+class ConvertRow:
+    number: int
+    external_id: str
+    transfer_account: str
+
+    @property
+    def log_id(self):
+        return self.external_id
+
+    @property
+    def label(self):
+        return self.external_id + " to " + self.transfer_account
 
 
 @dataclass(frozen=True)
@@ -161,7 +216,7 @@ def parse_options(args):
         name, rest = rest[0], rest[1:]
         if name in found:
             raise InputError("argument given twice. " + USAGE)
-        if name in ("--dry-run", "--bootstrap"):
+        if name == "--dry-run" or name in MODES:
             found = {**found, name: True}
         elif name == "--format" and rest and rest[0] in ("json", "csv"):
             found, rest = {**found, name: rest[0]}, rest[1:]
@@ -169,10 +224,10 @@ def parse_options(args):
             found, rest = {**found, name: rest[0]}, rest[1:]
         else:
             raise InputError("argument not allowed. " + USAGE)
-    options = Options("--dry-run" in found, "--bootstrap" in found, found.get("--format"), found.get("--month"))
-    if options.bootstrap == bool(options.fmt) or (options.bootstrap and options.month):
-        raise InputError("use either --format or --bootstrap. " + USAGE)
-    return options
+    chosen = [m for m in (*MODES, "--format") if m in found]
+    if len(chosen) != 1 or ("--month" in found and chosen != ["--format"]):
+        raise InputError("use exactly one mode. " + USAGE)
+    return Options("--dry-run" in found, chosen[0], found.get("--format"), found.get("--month"))
 
 
 def read_limited(stream):
@@ -308,18 +363,71 @@ def with_apple_ids(rows):
     return result
 
 
-def parse_rows(text, fmt):
-    raw_rows = load_json(text) if fmt == "json" else load_csv(text)
-    if len(raw_rows) > MAX_ROWS:
+def check_size(rows):
+    if len(rows) > MAX_ROWS:
         raise InputError("more than %d rows" % MAX_ROWS)
+    return rows
+
+
+def reject(errors):
+    if errors:
+        more = ["... and %d more" % (len(errors) - 50)] if len(errors) > 50 else []
+        raise InputError("\n".join(["invalid input, nothing was posted:"] + errors[:50] + more))
+
+
+def parse_rows(text, fmt):
+    raw_rows = check_size(load_json(text) if fmt == "json" else load_csv(text))
     parsed = [(n, raw, read_values(raw)) for n, raw in enumerate(raw_rows, 1)]
     errors = ["row %d: %s" % (n, p) for n, raw, v in parsed for p in row_problems(raw, v)]
     ids = Counter(v["external_id"] for _, _, v in parsed if v["external_id"])
     errors += ["row %d: duplicate external_id in this file" % n for n, _, v in parsed if ids[v["external_id"]] > 1]
-    if errors:
-        more = ["... and %d more" % (len(errors) - 50)] if len(errors) > 50 else []
-        raise InputError("\n".join(["invalid input, nothing was posted:"] + errors[:50] + more))
+    reject(errors)
     return with_apple_ids([to_row(n, v) for n, _, v in parsed])
+
+
+def past_date(text):
+    return is_date(text) and date.fromisoformat(text) <= date.today()
+
+
+def zero_or_more(text):
+    return bool(re.fullmatch(r"[0-9]{1,9}(\.[0-9]{1,2})?", text))
+
+
+# For each mode: field -> (check, reason).
+MODE_FIELDS = {
+    "--set-opening-balances": {
+        "account": (ACCOUNTS.__contains__, "unknown account"),
+        "date": (past_date, "must be YYYY-MM-DD and not in the future"),
+        "amount": (zero_or_more, "must be zero or more with at most 2 decimals; for a card, the amount owed")},
+    "--sync-balances": {
+        "account": (INVESTMENTS.__contains__, "must be one of the investment accounts"),
+        "date": (past_date, "must be YYYY-MM-DD and not in the future"),
+        "balance": (zero_or_more, "must be zero or more with at most 2 decimals"),
+        "from_zero": (("", "true", "false").__contains__, "must be true or false")},
+    "--convert-transfers": {
+        "external_id": (re.compile(r"[A-Za-z0-9_-]{1,200}").fullmatch, "must be letters, digits, - and _"),
+        "transfer_account": (ACCOUNTS.__contains__, "unknown account")},
+}
+MODE_KEYS = {"--set-opening-balances": ("account",), "--sync-balances": ("account", "date"),
+             "--convert-transfers": ("external_id",)}
+
+
+def parse_mode_rows(text, mode):
+    fields = MODE_FIELDS[mode]
+    raw_rows = check_size(load_json(text))
+    parsed = [(n, raw, {f: clean(raw.get(f)) or "" for f in fields}) for n, raw in enumerate(raw_rows, 1)]
+    errors = ["row %d: unknown field" % n for n, raw, _ in parsed if not set(raw) <= set(fields)]
+    errors += ["row %d: %s: %s" % (n, f, reason) for n, _, v in parsed
+               for f, (check, reason) in fields.items() if not check(v[f])]
+    keys = [tuple(v[f] for f in MODE_KEYS[mode]) for _, _, v in parsed]
+    seen = Counter(keys)
+    errors += ["row %d: duplicate %s in this file" % (n, " and ".join(MODE_KEYS[mode]))
+               for (n, _, _), key in zip(parsed, keys) if seen[key] > 1]
+    reject(errors)
+    if mode == "--convert-transfers":
+        return [ConvertRow(n, **v) for n, _, v in parsed]
+    return [BalanceRow(n, v["account"], v["date"], Decimal(v.get("amount") or v["balance"]),
+                       v.get("from_zero") == "true") for n, _, v in parsed]
 
 
 # --- Transfers -------------------------------------------------------------------------------
@@ -520,26 +628,27 @@ class Log:
 
 class Report:
     KINDS = ("created", "duplicate", "pending", "out-of-month", "flagged", "failed")
+    WOULD = {"created": "would create", "changed": "would change", "adjusted": "would adjust",
+             "converted": "would convert"}
 
-    def __init__(self, log, dry_run):
+    def __init__(self, log, dry_run, kinds=KINDS, show_all=False):
         self._log, self._dry_run, self._counts = log, dry_run, Counter()
+        self._kinds, self._show_all = kinds, show_all or dry_run
 
     def add(self, kind, rows, note="", private=""):
+        """note is logged; private, which may hold amounts, is only shown."""
         self._counts[kind] += 1
         numbers = "+".join(str(r.number) for r in rows)
-        ids = " ".join(r.external_id or "-" for r in rows)
-        self._log.write("%s row=%s id=%s %s" % (kind, numbers, ids, note))
-        if kind in ("flagged", "failed") or self._dry_run:
-            label = "would create" if kind == "created" and self._dry_run else kind
-            r = rows[0]
-            say(" ".join(x for x in ("row %s: %s" % (numbers, label), r.date, r.source_account, r.direction, r.amount,
-                                     r.merchant or r.description, note, private) if x))
+        self._log.write("%s row=%s id=%s %s" % (kind, numbers, " ".join(r.log_id for r in rows), note))
+        if kind in ("flagged", "failed", "not-found") or self._show_all:
+            result = self.WOULD.get(kind, kind) if self._dry_run else kind
+            say(" ".join(x for x in ("row %s: %s" % (numbers, result), rows[0].label, note, private) if x))
 
     def finish(self):
-        line = " ".join("%s=%d" % (k, self._counts[k]) for k in self.KINDS)
+        line = " ".join("%s=%d" % (k, self._counts[k]) for k in self._kinds)
         self._log.write(line)
         say(("dry-run: " if self._dry_run else "summary: ") + line)
-        return 1 if self._counts["failed"] else 0
+        return 1 if self._counts["failed"] or self._counts["not-found"] else 0
 
 
 @contextlib.contextmanager
@@ -555,13 +664,17 @@ def run_lock():
 
 # --- Bootstrap -------------------------------------------------------------------------------
 
-def find_account(existing, account):
+def matching_accounts(existing, account):
     """Match by number (a full number ending in the key counts), then by exact name."""
     def number(item):
         return str(item["attributes"].get("account_number") or "")
     by_number = [i for i in existing if number(i) == account.key
                  or (account.key.isdigit() and number(i).endswith(account.key))]
-    found = by_number or [i for i in existing if i["attributes"]["name"].lower() == account.name.lower()]
+    return by_number or [i for i in existing if i["attributes"]["name"].lower() == account.name.lower()]
+
+
+def find_account(existing, account):
+    found = matching_accounts(existing, account)
     if len(found) > 1:
         raise RunError("more than one Firefly account matches %s" % account.key)
     return found[0] if found else None
@@ -570,7 +683,8 @@ def find_account(existing, account):
 def account_body(account):
     card = {"credit_card_type": "monthlyFull", "monthly_payment_date": "%d-01-01" % date.today().year}
     return {"name": account.name, "type": "asset", "account_role": account.role, "account_number": account.key,
-            "currency_code": "USD", "notes": SCOPE_NOTES[account.scope] + " Filled by the Finance bot.",
+            "currency_code": "USD", "include_net_worth": True,
+            "notes": SCOPE_NOTES[account.scope] + " Filled by the Finance bot.",
             **(card if account.role == "ccAsset" else {})}
 
 
@@ -725,19 +839,18 @@ def drop_known(api, rows, report):
     return keep
 
 
-def import_rows(api, rows, options, log):
-    report = Report(log, options.dry_run)
-    wanted = select_rows(rows, options, report)
-    context = make_context(api, wanted, options.dry_run)
-    fresh = drop_known(api, wanted, report)
+def run_jobs(jobs, report):
+    """Run [(rows, function returning (result, note, private))]; stop trying once the connection is gone."""
     broken = 0
-    for used, job in plan_jobs(context, fresh):
+    for used, job in jobs:
         if broken >= MAX_CONNECTION_ERRORS:
             report.add("failed", used, "not attempted, connection lost")
             continue
         try:
             result, note, private = job()
             broken = 0
+        except RowError as error:
+            result, note, private = "failed", str(error), ""
         except ApiError as error:
             result, note, private = "failed", "status=%d" % error.status, str(error)
             broken = broken + 1 if error.status == 0 else 0
@@ -745,7 +858,245 @@ def import_rows(api, rows, options, log):
     return report.finish()
 
 
+def import_rows(api, rows, options, log):
+    report = Report(log, options.dry_run)
+    wanted = select_rows(rows, options, report)
+    context = make_context(api, wanted, options.dry_run)
+    fresh = drop_known(api, wanted, report)
+    return run_jobs(plan_jobs(context, fresh), report)
+
+
+# --- Account list and balances ---------------------------------------------------------------
+
+def day_of(timestamp):
+    return (timestamp or "")[:10]
+
+
+def money(value):
+    return "%.2f" % Decimal(value or 0)
+
+
+def list_accounts(api, log):
+    items = [i for kind in ("asset", "liabilities") for i in api.list("/api/v1/accounts", type=kind)]
+    keys = {i["id"]: a.key for a in ACCOUNTS.values() for i in matching_accounts(items, a)}
+    say("name | type | key | balance | opening balance | opening date | in net worth")
+    for item in items:
+        a = item["attributes"]
+        opened = day_of(a.get("opening_balance_date"))
+        # A name can contain a full account number: show only its last 4 digits.
+        name = re.sub(r"[0-9](?=[0-9]{4})", "*", clean(a["name"]))
+        say(" | ".join((name, "/".join(x for x in (a["type"], a.get("account_role")) if x),
+                        keys.get(item["id"], "unknown"), money(a["current_balance"]),
+                        money(a["opening_balance"]) if opened else "-", opened or "-",
+                        "yes" if a["include_net_worth"] else "no")))
+    line = "known=%d unknown=%d" % (len(keys), len(items) - len(keys))
+    log.write(line)
+    say("summary: " + line)
+    return 0
+
+
+def read_asset(api, key, day=None):
+    """The asset account for a key, with its balance at the end of a day (default: now)."""
+    try:
+        found = find_account(api.list("/api/v1/accounts", type="asset", **({"date": day} if day else {})),
+                             ACCOUNTS[key])
+    except RunError as error:
+        raise RowError(str(error)) from None
+    if not found:
+        if matching_accounts(api.list("/api/v1/accounts", type="liabilities"), ACCOUNTS[key]):
+            raise RowError("this is a Firefly liability; only asset accounts are supported")
+        raise RowError("no Firefly account for %s; run --bootstrap first" % key)
+    if found["attributes"]["currency_code"] != "USD":
+        raise RowError("the account is not in USD")
+    return found
+
+
+def opening_of(item):
+    """(amount, date) of the opening balance, or None."""
+    day = day_of(item["attributes"].get("opening_balance_date"))
+    return (Decimal(item["attributes"]["opening_balance"]), day) if day else None
+
+
+def last_sync(api, key, account_id):
+    """Date of the newest adjustment on an account, or "". Changing anything up to it would count twice."""
+    if key not in INVESTMENTS:
+        return ""
+    groups = api.list("/api/v1/accounts/%s/transactions" % account_id, type="all",
+                      start="2000-01-01", end=date.today().isoformat())
+    return max((s["date"][:10] for g in groups for s in g["attributes"]["transactions"]
+                if (s["external_id"] or "").startswith(SYNC_PREFIX)), default="")
+
+
+def set_opening_balance(api, r, dry_run):
+    item = read_asset(api, r.account)
+    old = opening_of(item)
+    # Cards are asset accounts, where money owed is a negative balance.
+    new = (-r.amount if ACCOUNTS[r.account].role == "ccAsset" else r.amount, r.date)
+    if old == new or (not r.amount and not old):
+        return "unchanged", "", "%s on %s" % (money(old[0]), old[1]) if old else "none"
+    if not r.amount:
+        raise RowError("Firefly ignores an opening balance of 0; clear it in Firefly instead")
+    if last_sync(api, r.account, item["id"]):
+        raise RowError("the account was already synced, so this would shift its balance; "
+                       "delete its adjustments in Firefly first")
+    if not dry_run:
+        # Without a time, Firefly would use the current one.
+        api.call("PUT", "/api/v1/accounts/" + item["id"],
+                 body={"opening_balance": money(new[0]), "opening_balance_date": r.date + " 00:00:00"})
+        if opening_of(read_asset(api, r.account)) != new:
+            raise RowError("Firefly accepted the change but did not apply it")
+    before = "%s on %s" % (money(old[0]), old[1]) if old else "none"
+    return "changed", "", "%s -> %s on %s" % (before, money(new[0]), r.date)
+
+
+def set_opening_balances(api, rows, options, log):
+    report = Report(log, options.dry_run, ("changed", "unchanged", "failed"), show_all=True)
+    return run_jobs([([r], lambda r=r: set_opening_balance(api, r, options.dry_run)) for r in rows], report)
+
+
+def adjustment_body(account_id, r, difference):
+    sides = ({"type": "deposit", "source_name": ADJUSTMENT, "destination_id": account_id} if difference > 0
+             else {"type": "withdrawal", "source_id": account_id, "destination_name": ADJUSTMENT})
+    return {**sides, "date": r.date, "amount": money(abs(difference)), "currency_code": "USD",
+            "description": ADJUSTMENT, "category_name": ADJUSTMENT_CATEGORY,
+            "external_id": "%s%s-%s" % (SYNC_PREFIX, r.account, r.date),
+            "tags": ["finance-bot", ACCOUNTS[r.account].scope]}
+
+
+def sync_balance(context, r, planned):
+    """Post the difference. planned holds what a dry run would have posted for earlier dates."""
+    item = read_asset(context.api, r.account, r.date)
+    opening = opening_of(item)
+    synced = last_sync(context.api, r.account, item["id"])
+    if not (opening or r.from_zero or synced or r.account in planned):
+        raise RowError("set an opening balance first, or the whole balance would count as a gain; "
+                       "if the account really started at 0, send from_zero on each of its rows")
+    if opening and r.date < opening[1]:
+        raise RowError("the date is before the opening balance")
+    before = Decimal(item["attributes"]["current_balance"]) + planned[r.account]
+    difference = r.amount - before
+    if not difference:
+        return "unchanged", "", "balance=" + money(before)
+    if synced > r.date:
+        raise RowError("there is a later adjustment, which this would shift")
+    body = adjustment_body(item["id"], r, difference)
+    if context.api.knows(body["external_id"]):
+        raise RowError("this date already has an adjustment, maybe a deleted one; sync a later date instead")
+    result, note, private = post(context, body)
+    if result != "created":
+        return "failed", note, private
+    if context.dry_run:
+        planned[r.account] += difference
+    elif Decimal(read_asset(context.api, r.account, r.date)["attributes"]["current_balance"]) != r.amount:
+        raise RowError("the adjustment was posted, but the balance is still different; check it in Firefly")
+    return "adjusted", note, "before=%s adjustment=%+.2f after=%s" % (money(before), difference, money(r.amount))
+
+
+def sync_balances(api, rows, options, log):
+    report = Report(log, options.dry_run, ("adjusted", "unchanged", "failed"), show_all=True)
+    context, planned = Context(api, {}, {}, options.dry_run), Counter()
+    ordered = sorted(rows, key=lambda r: (r.date, r.number))
+    return run_jobs([([r], lambda r=r: sync_balance(context, r, planned)) for r in ordered], report)
+
+
+# --- Withdrawals that should have been transfers ---------------------------------------------
+
+def read_group(api, group_id):
+    """All parts of a transaction. A search result can leave out parts of a split."""
+    return api.call("GET", "/api/v1/transactions/" + group_id)["data"]["attributes"]["transactions"]
+
+
+def other_side_exists(api, tx, target_id):
+    """True if the receiving account already shows this money coming in."""
+    day, span = date.fromisoformat(tx["date"][:10]), timedelta(days=TRANSFER_DAYS)
+    groups = api.list("/api/v1/accounts/%s/transactions" % target_id, type="all",
+                      start=(day - span).isoformat(), end=(day + span).isoformat())
+    return any(str(s["destination_id"]) == target_id and Decimal(s["amount"]) == Decimal(tx["amount"])
+               and (s["type"] == "deposit" and not (s["external_id"] or "").startswith(SYNC_PREFIX)
+                    or s["type"] == "transfer" and str(s["source_id"]) == str(tx["source_id"])
+                    and s["internal_reference"] == MISSING["out"])
+               for g in groups for s in g["attributes"]["transactions"])
+
+
+def check_convertible(api, parts, key, target_id):
+    tx = parts[0]
+    problems = (
+        (len(parts) != 1, "it is a split transaction"),
+        (tx["type"] != "withdrawal", "only a withdrawal can be converted"),
+        (tx["reconciled"], "it is reconciled"),
+        (str(tx["source_id"]) == target_id, "it would go to the same account"),
+    )
+    for wrong, reason in problems:
+        if wrong:
+            raise RowError(reason)
+    if other_side_exists(api, tx, target_id):
+        raise RowError("the other side seems to be in the target account already")
+    if last_sync(api, key, target_id) >= tx["date"][:10]:
+        raise RowError("the target account was already synced for that date, so the money would count twice; "
+                       "delete that adjustment in Firefly, convert, then sync a later date")
+
+
+def convert_transfer(api, r, dry_run):
+    found = {str(g["id"]) for g in api.list("/api/v1/search/transactions", query='external_id_is:"%s"' % r.external_id)}
+    if not found:
+        return "not-found", "", ""
+    if len(found) > 1:
+        raise RowError("more than one transaction has this ID")
+    (group_id,) = found
+    target_id = str(read_asset(api, r.transfer_account)["id"])
+    parts = read_group(api, group_id)
+    old = parts[0]
+    if len(parts) == 1 and old["type"] == "transfer":
+        same = str(old["destination_id"]) == target_id
+        return "skipped", "already a transfer" + ("" if same else ", but to a different account"), ""
+    check_convertible(api, parts, r.transfer_account, target_id)
+    if not dry_run:
+        api.call("PUT", "/api/v1/transactions/" + group_id, body={
+            "apply_rules": False, "fire_webhooks": False, "transactions": [{
+                "transaction_journal_id": old["transaction_journal_id"], "type": "transfer",
+                "source_id": old["source_id"], "destination_id": target_id, "category_name": "Transfers",
+                # As in an import: the receiving side can still join this transfer later.
+                "internal_reference": old["internal_reference"] or MISSING["in"]}]})
+        check_converted(old, read_group(api, group_id), target_id)
+    return "converted", "", "%s %s" % (old["date"][:10], money(old["amount"]))
+
+
+def check_converted(old, parts, target_id):
+    def kept(tx):
+        return (str(tx["source_id"]), tx["date"], Decimal(tx["amount"]), tx["description"], tx["external_id"],
+                sorted(tx["tags"] or []))
+    new = parts[0]
+    if len(parts) != 1 or new["type"] != "transfer" or str(new["destination_id"]) != target_id:
+        raise RowError("Firefly accepted the change but did not apply it")
+    if kept(new) != kept(old):
+        raise RowError("converted, but another field changed too; check it in Firefly")
+
+
+def convert_transfers(api, rows, options, log):
+    report = Report(log, options.dry_run, ("converted", "skipped", "not-found", "failed"), show_all=True)
+    return run_jobs([([r], lambda r=r: convert_transfer(api, r, options.dry_run)) for r in rows], report)
+
+
 # --- Entry point -----------------------------------------------------------------------------
+
+NO_DATA = ("--bootstrap", "--list-accounts")
+
+
+def read_rows(text, options):
+    if options.mode in NO_DATA:
+        return []
+    return parse_rows(text, options.fmt) if options.mode == "--format" else parse_mode_rows(text, options.mode)
+
+
+def run_mode(api, rows, options, log):
+    if options.mode == "--bootstrap":
+        return bootstrap(api, options, log)
+    if options.mode == "--list-accounts":
+        return list_accounts(api, log)
+    action = {"--format": import_rows, "--set-opening-balances": set_opening_balances,
+              "--sync-balances": sync_balances, "--convert-transfers": convert_transfers}[options.mode]
+    return action(api, rows, options, log)
+
 
 def run(argv, environ, log):
     args, forced = requested_args(argv, environ)
@@ -753,14 +1104,14 @@ def run(argv, environ, log):
     log.write("start forced=%s %s script=%s" % (forced, options, hashlib.sha256(
         Path(__file__).read_bytes()).hexdigest()[:16]))
     env_token = None if forced else environ.get("FIREFLY_TOKEN")
-    needs_stdin = not (env_token and options.bootstrap)
+    needs_stdin = not (env_token and options.mode in NO_DATA)
     token, text = split_input(read_limited(sys.stdin.buffer) if needs_stdin else b"", env_token)
-    rows = [] if options.bootstrap else parse_rows(text, options.fmt)
+    rows = read_rows(text, options)
     with run_lock(), port_forward() as url:
         api = Firefly(url, token)
         try:
             api.call("GET", "/api/v1/about/user")
-            return bootstrap(api, options, log) if options.bootstrap else import_rows(api, rows, options, log)
+            return run_mode(api, rows, options, log)
         except ApiError as error:
             if error.status == 401:
                 raise InputError("Firefly rejected the token") from None
