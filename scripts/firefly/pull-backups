@@ -1,0 +1,120 @@
+#!/usr/bin/python3 -I
+"""Copy the weekly Firefly dumps from the Mac mini to this MacBook. See docs/firefly-import.md.
+
+Read-only on the mini. Being offline is normal for a laptop, so it only notifies when the
+newest copy is too old or a copy is damaged.
+"""
+import hashlib
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+MINI = "connor@100.123.24.88"
+DEST = Path.home() / "Library/Application Support/firefly-backups"
+KEEP = 26
+MAX_AGE = timedelta(days=9)
+KUBECTL = "/opt/homebrew/bin/kubectl --context kind-desktop"
+DOCKER = "/usr/local/bin/docker"
+NAME = re.compile(r"firefly-([0-9]{8}-[0-9]{6})\.dump")
+FIND_VOLUME = (
+    "pv=$(%s -n firefly get pvc firefly-backup -o jsonpath='{.spec.volumeName}') && %s get pv \"$pv\" -o "
+    "jsonpath='{.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0]} {.spec.hostPath.path}'"
+    % (KUBECTL, KUBECTL))
+
+
+class PullError(Exception):
+    pass
+
+
+class DamagedCopy(PullError):
+    pass
+
+
+def now():
+    return datetime.now()
+
+
+def remote(command):
+    try:
+        done = subprocess.run(["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", MINI, command],
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        raise PullError("the mini did not answer in time") from None
+    if done.returncode:
+        raise PullError("ssh failed: " + done.stderr.decode(errors="replace").strip()[-300:])
+    return done.stdout
+
+
+def notify(text):
+    subprocess.run(["/usr/bin/osascript", "-e", "on run argv", "-e",
+                    'display notification (item 1 of argv) with title "Firefly backup"', "-e", "end run", text],
+                   check=False)
+
+
+def find_volume():
+    match = re.fullmatch(r"([a-z0-9-]+) (/[A-Za-z0-9/_.-]+)", remote(FIND_VOLUME).decode().strip())
+    if not match:
+        raise PullError("could not find the backup volume")
+    return match.groups()
+
+
+def list_dumps(node, folder):
+    """Return {file name: SHA-256} of the dumps on the mini."""
+    output = remote("%s exec %s sh -c 'sha256sum %s/firefly-*.dump'" % (DOCKER, node, folder)).decode()
+    pairs = [line.split(None, 1) for line in output.splitlines()]
+    dumps = {path.rsplit("/", 1)[-1]: digest for digest, path in pairs}
+    if not all(NAME.fullmatch(name) for name in dumps):
+        raise PullError("unexpected file name in the backup volume")
+    return dumps
+
+
+def pull():
+    node, folder = find_volume()
+    dumps = list_dumps(node, folder)
+    for name in sorted(dumps):
+        target = DEST / name
+        if target.exists():
+            continue
+        data = remote("%s exec %s cat %s/%s" % (DOCKER, node, folder, name))
+        if hashlib.sha256(data).hexdigest() != dumps[name]:
+            raise DamagedCopy("checksum mismatch for " + name)
+        partial = DEST / (name + ".partial")
+        partial.write_bytes(data)
+        partial.replace(target)
+        print("copied " + name)
+
+
+def local_dumps():
+    return sorted(p for p in DEST.iterdir() if NAME.fullmatch(p.name))
+
+
+def is_stale():
+    copies = local_dumps()
+    if not copies:
+        return True
+    newest = datetime.strptime(NAME.fullmatch(copies[-1].name).group(1), "%Y%m%d-%H%M%S")
+    return now() - newest > MAX_AGE
+
+
+def main():
+    os.umask(0o077)
+    DEST.mkdir(mode=0o700, parents=True, exist_ok=True)
+    code, damaged = 0, False
+    try:
+        pull()
+        for old in local_dumps()[:-KEEP]:
+            old.unlink()
+    except (PullError, OSError) as error:
+        print("%s error: %s" % (now().isoformat(timespec="seconds"), error), file=sys.stderr)
+        code, damaged = 1, isinstance(error, DamagedCopy)
+    if damaged or is_stale():
+        notify("A copy was damaged." if damaged else "The newest copy on this MacBook is missing or over 9 days old.")
+        code = 1
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
