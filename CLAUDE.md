@@ -18,7 +18,7 @@ kubectl kustomize infrastructure > /dev/null   # kustomize build for a given tre
 kubectl kustomize apps > /dev/null
 kubectl kustomize clusters/desktop > /dev/null
 kubectl kustomize <dir> | kubeconform -summary -ignore-missing-schemas
-yamllint -c "{extends: default, rules: {line-length: disable, comments: disable}}" clusters/ infrastructure/ apps/ .github/workflows/
+yamllint -d "{extends: default, rules: {line-length: disable, comments: disable}}" clusters/ infrastructure/ apps/ .github/workflows/
 ```
 
 Trigger reconciliation manually instead of waiting for the sync interval:

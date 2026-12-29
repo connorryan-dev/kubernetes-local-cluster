@@ -6,3 +6,5 @@ resources:
   - deployment.yaml
   - service.yaml
   - cronjob.yaml
+  - backup-pvc.yaml
+  - backup-cronjob.yaml
