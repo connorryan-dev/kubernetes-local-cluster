@@ -55,6 +55,14 @@ A launchd job copies the dumps to the MacBook, so one survives losing both the N
 That copy, restoring a dump and the Finance bot's monthly transaction import are described in
 [docs/firefly-import.md](../docs/firefly-import.md).
 
+## Terraform state (`apps/tfstate/`)
+
+Namespace `tfstate` holds the Terraform state of `databricks-unity-catalog-terraform`
+(kubernetes backend: one Secret `tfstate-default-<key>` per requested resource, plus a
+Lease per state for locking). Bentra runners authenticate as the `terraform-state`
+ServiceAccount, whose Role covers Secrets and Leases in this namespace only. The
+namespace's quota allows no pods. Token setup: `docs/secrets.md`.
+
 ## Capacitor (Flux UI)
 
 Not deployed in-cluster. Run Capacitor Next locally instead — it uses your kubeconfig and adds

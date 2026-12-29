@@ -1,0 +1,6 @@
+# Terraform state for databricks-unity-catalog-terraform: one Secret per
+# requested resource (kubernetes backend), plus a Lease per state for locking.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tfstate

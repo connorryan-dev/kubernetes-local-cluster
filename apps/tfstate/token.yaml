@@ -1,0 +1,9 @@
+# Long-lived token for the terraform-state ServiceAccount. Kubernetes fills in
+# the token; nothing secret is committed. Read it with the command in docs/secrets.md.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: terraform-state-token
+  annotations:
+    kubernetes.io/service-account.name: terraform-state
+type: kubernetes.io/service-account-token

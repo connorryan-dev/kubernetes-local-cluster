@@ -4,4 +4,6 @@ resources:
   - openbao/
   - redis/
   - github-runners/
+  - bentra-mcp/
+  - tfstate/
   - firefly/
