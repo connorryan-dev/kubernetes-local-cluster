@@ -51,8 +51,9 @@ not included. To take a dump now:
 kubectl -n firefly create job --from=cronjob/firefly-backup firefly-backup-manual
 ```
 
-Restore a dump with `pg_restore --clean --if-exists --no-owner` as the `firefly` role, with the
-`firefly` Deployment stopped.
+A launchd job copies the dumps to the MacBook, so one survives losing both the NAS and the mini.
+That copy, restoring a dump and the Finance bot's monthly transaction import are described in
+[docs/firefly-import.md](../docs/firefly-import.md).
 
 ## Capacitor (Flux UI)
 
