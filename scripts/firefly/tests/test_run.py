@@ -52,7 +52,7 @@ class Base(unittest.TestCase):
 class Bootstrap(Base):
     def test_creates_everything_once(self):
         self.ready()
-        self.assertEqual(len(self.api.accounts), 9)
+        self.assertEqual(len(self.api.accounts), 13)
         self.assertEqual(len(self.api.categories), 12)
         self.assertEqual(len(self.api.budgets), 4)
         card = next(a for a in self.api.accounts if a["account_number"] == "2409")
@@ -70,7 +70,7 @@ class Bootstrap(Base):
         self.api.accounts = [{"id": "50", "type": "asset", "name": "My own name", "account_role": "defaultAsset",
                               "account_number": "000111226938"}]
         self.ready()
-        self.assertEqual(len(self.api.accounts), 9)
+        self.assertEqual(len(self.api.accounts), 13)
         self.assertEqual(self.api.accounts[0]["name"], "My own name")
 
     def test_stops_on_a_liability_with_the_same_key(self):

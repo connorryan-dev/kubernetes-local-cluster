@@ -6,6 +6,7 @@ import json
 import re
 import sys
 import threading
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -48,6 +49,7 @@ class FakeFirefly:
         self.writes = []
         self.fail_next = None  # (status, body): returned instead of storing
         self.drop_after_store = False  # store, then answer 502 (lost reply)
+        self.ignore_updates = False  # answer 200 to a PUT but change nothing, as Firefly sometimes does
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self.url = "http://127.0.0.1:%d" % self.server.server_port
         threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
@@ -76,19 +78,45 @@ class FakeFirefly:
         if path == "/api/v1/accounts":
             kind = query["type"][0]
             wanted = {"asset": "asset", "liabilities": "liabilities"}[kind]
-            return 200, self.page([a for a in self.accounts if a["type"] == wanted], query)
+            day = query.get("date", ["9999-12-31"])[0]
+            return 200, self.page([self.account(a, day) for a in self.accounts if a["type"] == wanted], query)
+        if path == "/api/v1/search/transactions":
+            wanted = re.fullmatch(r'external_id_is:"([A-Za-z0-9_-]+)"', query["query"][0]).group(1)
+            # Only the matching part of a split, so the script can't rely on seeing the others here.
+            return 200, self.groups([t for t in self.transactions if t.get("external_id") == wanted])
+        match = re.fullmatch(r"/api/v1/transactions/(\d+)", path)
+        if match:
+            return 200, {"data": self.groups([t for t in self.transactions if t["id"] == match.group(1)])["data"][0]}
         if path == "/api/v1/categories":
             return 200, self.page(self.categories, query)
         if path == "/api/v1/budgets":
             return 200, self.page(self.budgets, query)
         match = re.fullmatch(r"/api/v1/accounts/(\d+)/transactions", path)
         if match:
-            found = [t for t in self.transactions if t["type"] == "transfer"
-                     and match.group(1) in (t["source_id"], t["destination_id"])
+            found = [t for t in self.transactions if query["type"][0] in ("all", t["type"])
+                     and match.group(1) in (t.get("source_id"), t.get("destination_id"))
                      and query["start"][0] <= t["date"][:10] <= query["end"][0]]
-            data = [{"id": t["id"], "attributes": {"transactions": [t]}} for t in found]
-            return 200, {"data": data, "meta": {"pagination": {"total_pages": 1}}}
+            return 200, self.groups(found)
         return 404, {"message": "not found"}
+
+    @staticmethod
+    def groups(transactions):
+        base = {"source_id": None, "destination_id": None, "internal_reference": None, "reconciled": False}
+        ids = list(dict.fromkeys(t["id"] for t in transactions))
+        data = [{"id": i, "attributes": {"transactions": [{**base, **t} for t in transactions if t["id"] == i]}}
+                for i in ids]
+        return {"data": data, "meta": {"pagination": {"total_pages": 1}}}
+
+    def account(self, a, day):
+        """The account as the API shows it, with its balance at the end of a day."""
+        opening, start = a.get("opening_balance"), (a.get("opening_balance_date") or "")[:10]
+        total = Decimal(opening) if opening and start <= day else Decimal(0)
+        for t in self.transactions:
+            if t["date"][:10] <= day:
+                total += Decimal(t["amount"]) * ((t.get("destination_id") == a["id"]) - (t.get("source_id") == a["id"]))
+        return {"account_number": None, "account_role": None, "currency_code": "USD", "include_net_worth": True,
+                **a, "current_balance": "%.2f" % total, "opening_balance": opening,
+                "opening_balance_date": start + "T00:00:00-05:00" if start else None}
 
     @staticmethod
     def page(items, query):
@@ -114,6 +142,11 @@ class FakeFirefly:
 
     def put(self, path, body):
         group = path.rsplit("/", 1)[1]
+        if self.ignore_updates:
+            return 200, {"data": {}}
+        if path.startswith("/api/v1/accounts/"):
+            self.accounts = [{**a, **body} if a["id"] == group else a for a in self.accounts]
+            return 200, {"data": {}}
         change = body["transactions"][0]
         self.transactions = [{**t, **change} if t["id"] == group else t for t in self.transactions]
         return 200, {"data": {}}
