@@ -1,4 +1,5 @@
 import json
+import random
 import unittest
 
 from helpers import TOKEN, load, row
@@ -133,6 +134,24 @@ class Pairing(unittest.TestCase):
         (t,) = self.legs(("in", "2409", "6938", "in", "2026-12-07"), ("out", "6938", "2409", "out", "2026-12-05"))
         self.assertEqual((t.out_leg.external_id, t.in_leg.external_id), ("out", "in"))
         self.assertEqual((t.from_key, t.to_key), ("6938", "2409"))
+
+    def test_finds_the_most_pairs_with_the_smallest_gap(self):
+        def best(outs, ins):
+            if not outs:
+                return 0, 0
+            options = [best(outs[1:], ins)]
+            for i, day in enumerate(ins):
+                if abs(day - outs[0]) <= fi.TRANSFER_DAYS:
+                    count, gap = best(outs[1:], ins[:i] + ins[i + 1:])
+                    options.append((count + 1, gap - abs(day - outs[0])))
+            return max(options)
+        picker = random.Random(3)
+        for _ in range(200):
+            outs, ins = ([picker.randint(1, 20) for _ in range(picker.randint(0, 4))] for _ in range(2))
+            found = self.legs(*[("o%d" % n, "6938", "2409", "out", "2026-12-%02d" % d) for n, d in enumerate(outs)],
+                              *[("i%d" % n, "2409", "6938", "in", "2026-12-%02d" % d) for n, d in enumerate(ins)])
+            gaps = [fi.days_apart(t.out_leg.date, t.in_leg.date) for t in found if t.out_leg and t.in_leg]
+            self.assertEqual((len(gaps), -sum(gaps)), best(outs, ins), (outs, ins))
 
     def test_too_far_apart_or_same_direction_stay_single(self):
         self.assertEqual(len(self.legs(("a", "6938", "2409", "out", "2026-12-01"),

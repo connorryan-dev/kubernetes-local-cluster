@@ -3,6 +3,7 @@ import http.client
 import io
 import json
 import os
+import random
 import stat
 import sys
 import tempfile
@@ -146,6 +147,35 @@ class Import(Base):
         self.call("--format json", [self.leg("inB", "in", "2027-01-07")])
         self.assertEqual([(t["external_id"], t["internal_reference"]) for t in self.api.transactions],
                          [("outA", "inA"), ("outB", "inB")])
+
+    def joined(self):
+        return sorted((t["external_id"], t["internal_reference"]) for t in self.api.transactions)
+
+    def test_early_side_does_not_strand_a_later_one(self):
+        self.call("--format json", [self.leg("H1", "out", "2026-12-01"), self.leg("H2", "out", "2026-12-06")])
+        self.call("--format json", [self.leg("L1", "in", "2026-12-05"), self.leg("L2", "in", "2026-12-09")])
+        self.assertEqual(self.joined(), [("H1", "L1"), ("H2", "L2")])
+
+    def test_waiting_half_does_not_split_a_same_day_pair(self):
+        self.call("--format json", [self.leg("outA", "out", "2026-12-15")])
+        self.call("--format json", [self.leg("outB", "out", "2026-12-20"), self.leg("inB", "in", "2026-12-20")])
+        self.call("--format json", [self.leg("inA", "in", "2026-12-14")])
+        self.assertEqual(self.joined(), [("outA", "inA"), ("outB", "inB")])
+
+    def test_random_split_runs_keep_every_side_once(self):
+        picker = random.Random(7)
+        for _ in range(25):
+            self.api.transactions = []
+            legs = [self.leg("%s%d" % (d, n), d, "2026-12-%02d" % picker.randint(1, 20))
+                    for n in range(4) for d in ("out", "in")]
+            picker.shuffle(legs)
+            runs = [legs[:3], legs[3:5], legs[5:], legs]
+            for number, part in enumerate(runs):
+                self.assertEqual(self.call("--format json", part), 0)
+                if number == 3:
+                    self.assertEqual((self.summary()["created"], self.summary()["duplicate"]), ("0", "8"))
+            sides = [x for pair in self.joined() for x in pair if not x.startswith("missing:")]
+            self.assertEqual(sorted(sides), sorted(r["external_id"] for r in legs))
 
     def test_dry_run_predicts_the_real_run(self):
         self.call("--format json", [self.leg("a", "out", "2026-12-31")])

@@ -113,9 +113,21 @@ class Row:
 
 
 @dataclass(frozen=True)
+class Half:
+    """A transfer already in Firefly of which only one side has been seen."""
+    from_key: str
+    to_key: str
+    amount: str
+    direction: str  # the side Firefly already has
+    date: str
+    journal: str
+    group: str
+
+
+@dataclass(frozen=True)
 class Transfer:
-    out_leg: Row | None
-    in_leg: Row | None
+    out_leg: Row | Half | None
+    in_leg: Row | Half | None
 
     @property
     def leg(self):
@@ -316,18 +328,57 @@ def days_apart(a, b):
     return abs((date.fromisoformat(a) - date.fromisoformat(b)).days)
 
 
-def pair_transfers(rows):
-    """Join the two sides of each transfer; a side without a partner stays alone."""
-    ordered = sorted(rows, key=lambda r: (r.date, r.external_id))
-    free = [r for r in ordered if r.direction == "in"]
-    result = []
-    for out in (r for r in ordered if r.direction == "out"):
-        match = next((r for r in free if r.amount == out.amount
-                      and (r.source_account, r.transfer_account) == (out.transfer_account, out.source_account)
-                      and days_apart(r.date, out.date) <= TRANSFER_DAYS), None)
-        free = [r for r in free if r is not match]
-        result.append(Transfer(out, match))
-    return result + [Transfer(None, r) for r in free]
+def match_sides(outs, ins):
+    """Pair two date-ordered lists: most pairs first, then smallest date gaps, then stored halves.
+
+    Choosing pairs one at a time can leave a side alone, which would post its transfer twice.
+    """
+    best = [[(0, 0, 0)] * (len(ins) + 1) for _ in range(len(outs) + 1)]
+
+    def paired(i, j):
+        out, back = outs[i], ins[j]
+        gap, stored = days_apart(out.date, back.date), isinstance(out, Half) + isinstance(back, Half)
+        if gap > TRANSFER_DAYS or stored == 2:
+            return None
+        count, gaps, halves = best[i + 1][j + 1]
+        return count + 1, gaps - gap, halves + stored
+
+    for i in reversed(range(len(outs))):
+        for j in reversed(range(len(ins))):
+            best[i][j] = max(best[i + 1][j], best[i][j + 1], paired(i, j) or (0, 0, 0))
+    i, j, pairs = 0, 0, []
+    while i < len(outs) and j < len(ins):
+        if best[i][j] == paired(i, j):
+            pairs.append((outs[i], ins[j]))
+            i, j = i + 1, j + 1
+        elif best[i][j] == best[i + 1][j]:
+            i += 1
+        else:
+            j += 1
+    return pairs
+
+
+def pair_transfers(rows, halves=()):
+    """Join the two sides of each transfer; a row without a partner stays alone."""
+    def route(side):
+        if isinstance(side, Half):
+            return side.from_key, side.to_key, side.amount
+        ends = (side.source_account, side.transfer_account)
+        return (*(ends if side.direction == "out" else ends[::-1]), side.amount)
+
+    def order(side):
+        return side.date, side.journal if isinstance(side, Half) else side.external_id
+
+    sides, result = sorted([*rows, *halves], key=order), []
+    for key in sorted({route(s) for s in sides}):
+        here = [s for s in sides if route(s) == key]
+        outs, ins = ([s for s in here if s.direction == d] for d in ("out", "in"))
+        pairs = match_sides(outs, ins)
+        done = {id(s) for pair in pairs for s in pair}
+        result += [Transfer(*pair) for pair in pairs]
+        result += [Transfer(s, None) if s.direction == "out" else Transfer(None, s)
+                   for s in here if id(s) not in done and not isinstance(s, Half)]
+    return result
 
 
 # --- Firefly API -----------------------------------------------------------------------------
@@ -607,38 +658,24 @@ def post(context, body):
 
 
 def waiting_halves(context, leg):
-    """Transfers in Firefly that still wait for this side, closest date first."""
+    """Transfers in Firefly that this row could complete."""
     t = Transfer(leg, None) if leg.direction == "out" else Transfer(None, leg)
     day, span = date.fromisoformat(leg.date), timedelta(days=TRANSFER_DAYS)
-    sides = (str(context.account_ids[t.from_key]), str(context.account_ids[t.to_key]))
-    groups = context.api.list("/api/v1/accounts/%s/transactions" % sides[0], type="transfer",
+    ends = (str(context.account_ids[t.from_key]), str(context.account_ids[t.to_key]))
+    groups = context.api.list("/api/v1/accounts/%s/transactions" % ends[0], type="transfer",
                               start=(day - span).isoformat(), end=(day + span).isoformat())
-    found = [(days_apart(s["date"][:10], leg.date), int(s["transaction_journal_id"]), str(g["id"]))
-             for g in groups for s in g["attributes"]["transactions"]
-             if (str(s["source_id"]), str(s["destination_id"])) == sides
-             and Decimal(s["amount"]) == Decimal(leg.amount) and s["internal_reference"] == MISSING[leg.direction]]
-    return [(group, journal) for _, journal, group in sorted(found)]
-
-
-def claim_halves(context, legs):
-    """Give each waiting half at most one side. Returns ([(leg, half)], legs left over)."""
-    claimed, rest, used = [], [], set()
-    for leg in sorted(legs, key=lambda r: (r.date, r.external_id)):
-        half = next((h for h in waiting_halves(context, leg) if h not in used), None)
-        if half:
-            claimed.append((leg, half))
-            used.add(half)
-        else:
-            rest.append(leg)
-    return claimed, rest
+    return {Half(t.from_key, t.to_key, leg.amount, "in" if leg.direction == "out" else "out", s["date"][:10],
+                 str(s["transaction_journal_id"]), str(g["id"]))
+            for g in groups for s in g["attributes"]["transactions"]
+            if (str(s["source_id"]), str(s["destination_id"])) == ends
+            and Decimal(s["amount"]) == Decimal(leg.amount) and s["internal_reference"] == MISSING[leg.direction]}
 
 
 def join_transfer(context, leg, half):
-    group, journal = half
     if not context.dry_run:
-        context.api.call("PUT", "/api/v1/transactions/" + group, body={
+        context.api.call("PUT", "/api/v1/transactions/" + half.group, body={
             "apply_rules": False, "fire_webhooks": False,
-            "transactions": [{"transaction_journal_id": str(journal), "internal_reference": leg.external_id}]})
+            "transactions": [{"transaction_journal_id": half.journal, "internal_reference": leg.external_id}]})
     return "duplicate", "second side of an existing transfer", ""
 
 
@@ -648,13 +685,19 @@ def post_transfer(context, t):
     return result, " ".join(x for x in (note, one_sided) if x), private
 
 
+def transfer_job(context, t):
+    sides = [x for x in (t.out_leg, t.in_leg) if x]
+    legs = [x for x in sides if isinstance(x, Row)]
+    half = next((x for x in sides if isinstance(x, Half)), None)
+    return legs, (lambda: join_transfer(context, legs[0], half)) if half else (lambda: post_transfer(context, t))
+
+
 def plan_jobs(context, rows):
-    """Return [(rows used, function that posts them)]. Halves already in Firefly go first."""
-    claimed, rest = claim_halves(context, [r for r in rows if r.kind == "transfer"])
+    """Return [(rows used, function that posts them)]."""
+    legs = [r for r in rows if r.kind == "transfer"]
+    halves = {h for leg in legs for h in waiting_halves(context, leg)}
     return ([([r], lambda r=r: post(context, simple_body(context, r))) for r in rows if r.kind != "transfer"]
-            + [([leg], lambda leg=leg, half=half: join_transfer(context, leg, half)) for leg, half in claimed]
-            + [([x for x in (t.out_leg, t.in_leg) if x], lambda t=t: post_transfer(context, t))
-               for t in pair_transfers(rest)])
+            + [transfer_job(context, t) for t in pair_transfers(legs, halves)])
 
 
 def select_rows(rows, options, report):
